@@ -64,8 +64,10 @@ def prefix_stats(eps, block=16):
             "reusable_from_same_agent": intra}
 
 
-async def run_agent(engine, ep, sp, rec):
+async def run_agent(engine, ep, sp, rec, gap=0.0):
     for k, ids in enumerate(ep["calls"]):
+        if k and gap:
+            await asyncio.sleep(gap)  # 도구 실행 시간: 이 동안 GPU는 다른 에이전트를 처리하고, 이 에이전트의 KV는 밀려날 수 있다
         t0 = time.perf_counter(); ttft = None
         async for o in engine.generate(TokensPrompt(prompt_token_ids=ids), sp, request_id=str(uuid.uuid4())):
             if ttft is None and o.outputs and o.outputs[0].token_ids:
@@ -92,7 +94,7 @@ async def main_async(a):
 
     async def guarded(ep):
         async with sem:
-            await run_agent(engine, ep, sp, rec)
+            await run_agent(engine, ep, sp, rec, a.gap)
 
     t0 = time.perf_counter()
     await asyncio.gather(*(guarded(ep) for ep in eps))
@@ -101,10 +103,10 @@ async def main_async(a):
     summ = {"cache": a.cache, "layout": a.layout, "conc": a.conc, "tag": a.tag, "calls": len(rec),
             "wall_s": wall, "calls_per_s": len(rec) / wall, "prompt_tok_per_s": stats["prompt_tokens"] / wall,
             "ttft_p50": float(np.median(ttft)), "ttft_p90": float(np.percentile(ttft, 90)),
-            "e2e_p50": float(np.median(e2e)), "kv_blocks": a.kv_blocks,
+            "e2e_p50": float(np.median(e2e)), "kv_blocks": a.kv_blocks, "gap": a.gap,
             "measured_hit_frac": sum(r["cached"] or 0 for r in rec) / sum(r["in"] for r in rec), **stats}
     out = HERE / "results"; out.mkdir(exist_ok=True)
-    name = f"{a.cache}_{a.layout}_c{a.conc}" + (f"_kv{a.kv_blocks}" if a.kv_blocks else "") + f"_{a.tag}"
+    name = f"{a.cache}_{a.layout}_c{a.conc}" + (f"_kv{a.kv_blocks}" if a.kv_blocks else "") + (f"_gap{a.gap:g}" if a.gap else "") + f"_{a.tag}"
     json.dump({"summary": summ, "records": rec}, open(out / f"{name}.json", "w"), indent=1)
     print(json.dumps(summ, indent=1))
 
@@ -116,5 +118,6 @@ if __name__ == "__main__":
     p.add_argument("--conc", type=int, default=1)
     p.add_argument("--max-len", type=int, default=16384)
     p.add_argument("--kv-blocks", type=int, default=None, help="KV cache 블록 수 고정 (16토큰/블록). 없으면 남는 메모리 전부")
+    p.add_argument("--gap", type=float, default=0.0, help="호출 사이 도구 실행 시간(초)")
     p.add_argument("--tag", default="r0")
     asyncio.run(main_async(p.parse_args()))
